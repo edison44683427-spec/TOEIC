@@ -1,0 +1,1187 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TOEIC 800+ 互動式聽力模擬測驗</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<!-- 個人設定（API 金鑰）。檔案不存在時會自動略過 -->
+<script src="config.js"></script>
+<style>
+  body { font-family: "Segoe UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif; }
+  .wave { display: inline-flex; align-items: center; height: 32px; }
+  .wave span { display: inline-block; width: 4px; margin: 0 2px; border-radius: 2px; background: currentColor; height: 6px;
+    animation: wave 0.9s ease-in-out infinite; animation-play-state: paused; opacity: .45; }
+  .wave.on span { animation-play-state: running; opacity: 1; }
+  .wave span:nth-child(2) { animation-delay: .12s } .wave span:nth-child(3) { animation-delay: .24s }
+  .wave span:nth-child(4) { animation-delay: .36s } .wave span:nth-child(5) { animation-delay: .48s }
+  .wave span:nth-child(6) { animation-delay: .60s } .wave span:nth-child(7) { animation-delay: .72s }
+  @keyframes wave { 0%,100% { height: 6px } 50% { height: 28px } }
+  .spin { animation: spin 1s linear infinite; display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg) } }
+</style>
+</head>
+<body class="min-h-screen overflow-y-auto bg-slate-100 text-slate-800">
+<div id="root" class="min-h-screen overflow-y-auto"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+/* ============================== 基本工具 ============================== */
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+};
+const K = {
+  bank: 'toeic800.bank', current: 'toeic800.currentId', stats: 'toeic800.stats',
+  prefs: 'toeic800.prefs', apiKey: 'toeic800.apiKey', seeded: 'toeic800.seeded',
+  modelStatus: 'toeic800.modelStatus', usage: 'toeic800.usage',
+};
+const CFG = window.TOEIC_CONFIG || {};
+const DEFAULT_MODELS = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-3-flash-preview'];
+const CONFIG_MODELS = (Array.isArray(CFG.models) && CFG.models.filter(Boolean).length) ? CFG.models.filter(Boolean)
+  : (CFG.model ? [CFG.model] : DEFAULT_MODELS);
+const BATCH_OPTIONS = [5, 8, 10];
+const DEFAULT_BATCH = BATCH_OPTIONS.includes(CFG.batchSize) ? CFG.batchSize : 10;
+const LOW_WATER = 2;          // 符合篩選的剩餘新題 ≤ 2 題才補題
+const MAX_PENDING = 60;       // 題庫上限，避免無限累積
+const LETTERS = ['A', 'B', 'C', 'D'];
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const shuffle = (arr) => { const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+// Google 免費額度每日於「太平洋時間午夜」重置，因此以太平洋時間的日期作為「今日」
+const ptDate = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
+const parseModels = (s) => String(s || '').split(/[\s,，;]+/).map(x => x.trim()).filter(Boolean);
+function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+
+/* ============================== 篩選設定 ============================== */
+const PARTS = [
+  { key: 'all', label: '全部隨機' },
+  { key: 'Part 2', label: 'Part 2 應答' },
+  { key: 'Part 3', label: 'Part 3 對話' },
+  { key: 'Part 4', label: 'Part 4 獨白' },
+];
+const TOPICS = [
+  { key: '綜合商務', en: 'General Business (office administration, HR, meetings, business travel, marketing, facilities)',
+    seeds: ['relocating a regional office', 'onboarding a group of new interns', 'rescheduling a client lunch', 'trade show booth logistics',
+      'upgrading the company intranet', 'launching an employee wellness program', 'booking a venue for the annual banquet', 'renewing a printer lease',
+      'a delayed business trip itinerary', 'a marketing campaign that underperformed', 'parking lot renovation affecting staff', 'a job candidate interview schedule'] },
+  { key: '工程製造與供應鏈', en: 'Engineering, Manufacturing & Supply Chain (production lines, quality control, logistics, inventory, equipment maintenance)',
+    seeds: ['a defective batch flagged by quality control', 'a conveyor belt maintenance shutdown', 'switching to a new packaging supplier',
+      'port congestion delaying raw materials', 'preparing for an ISO certification audit', 'retooling an assembly line for a new model',
+      'a warehouse inventory discrepancy', 'a safety inspection at the plant', 'a forklift fleet replacement', 'a prototype failing a stress test'] },
+  { key: '財務與採購談判', en: 'Finance & Procurement Negotiation (budgets, invoices, vendor contracts, pricing, audits, reimbursements)',
+    seeds: ['negotiating bulk pricing with a vendor', 'an invoice billed at the wrong rate', 'quarterly budget cuts', 'a late payment penalty dispute',
+      'a change to the expense reimbursement policy', 'comparing bids for office furniture', 'renewing a software license contract',
+      'currency fluctuation affecting import costs', 'an internal audit finding', 'a supplier requesting a price increase'] },
+  { key: '專案進度與客訴處理', en: 'Project Progress & Customer Complaint Handling (deadlines, milestones, client escalations, service recovery)',
+    seeds: ['a delayed website redesign launch', 'a client complaint about a damaged shipment', 'a milestone review meeting',
+      'a software bug reported by a key account', 'reallocating team members to meet a deadline', 'a customer demanding a refund for a late installation',
+      'scope changes requested by a client', 'a survey showing declining customer satisfaction', 'a missed delivery window for a hotel chain'] },
+];
+// 「綜合商務」視為全情境，可練到所有主題的題目
+const matches = (q, prefs) => (prefs.part === 'all' || q.part === prefs.part) && (prefs.topic === '綜合商務' || q.topicKey === prefs.topic);
+const pickNext = (bank, prefs, excludeId) => bank.find(q => !q.done && q.id !== excludeId && matches(q, prefs)) || null;
+
+/* ============================== 離線題庫（5 題） ============================== */
+const OFFLINE_BANK = [
+  {
+    id: 'offline-1', source: 'offline', part: 'Part 2', topic: '新分店裝修規劃', topicKey: '綜合商務',
+    segments: [{ speaker: 'Woman', gender: 'female', text: 'When will the revised floor plans for the new branch be ready?', zh: '新分店修改後的平面圖什麼時候會準備好？' }],
+    question: 'Listen carefully and choose the best response.',
+    options: ['The new branch is on Fifth Avenue.', 'That depends on when the architect gets back to us.', 'Yes, the plants need watering every day.', "I'm ready whenever you are."],
+    answerIndex: 1,
+    translation: '女：新分店修改後的平面圖什麼時候會準備好？\n(A) 新分店在第五大道上。\n(B) 那要看建築師什麼時候回覆我們。\n(C) 是的，那些植物每天都需要澆水。\n(D) 你準備好我就可以了。',
+    explanation: '【考點】When 問句的「間接回答」：不直接給時間，而是提出先決條件（取決於建築師何時回覆）。\n\n【同義替換對照】\n• be ready（何時完成）↔ depends on when the architect gets back to us（視建築師回覆時間而定）\n\n【干擾選項陷阱分析】\n• (A) 原字重現陷阱：重複 new branch，但回答的是「地點」，屬 Where 的錯誤聯想。\n• (C) 音近字陷阱：plants 與 plans 發音相近；且 When 問句不能用 Yes 回答。\n• (D) 原字重現陷阱：重複 ready，語意與題目無關。',
+  },
+  {
+    id: 'offline-2', source: 'offline', part: 'Part 2', topic: '供應商議價', topicKey: '財務與採購談判',
+    segments: [{ speaker: 'Man', gender: 'male', text: "Why don't we ask the supplier for a volume discount on our next order?", zh: '我們何不在下一筆訂單向供應商要求大量採購折扣？' }],
+    question: 'Listen carefully and choose the best response.',
+    options: ['Because the order was placed last week.', 'The volume on this speaker is too low.', "We've already locked in their lowest rate under the current contract.", 'The supply closet is on the second floor.'],
+    answerIndex: 2,
+    translation: '男：我們何不在下一筆訂單向供應商要求大量採購折扣？\n(A) 因為訂單是上週下的。\n(B) 這個喇叭的音量太小了。\n(C) 我們在現行合約下已經鎖定他們的最低價了。\n(D) 用品儲藏室在二樓。',
+    explanation: "【考點】Why don't we...（提議句）的「間接回答」：以「已鎖定最低價、沒有再議價空間」的實務障礙婉拒提議。\n\n【同義替換對照】\n• volume discount（大量採購折扣）↔ lowest rate（最低價格）\n• ask for a discount（要求折扣）↔ already locked in（已鎖定，暗示無法再談）\n\n【干擾選項陷阱分析】\n• (A) Wh 錯誤聯想：Why don't we 是提議而非詢問原因，用 Because 回答是陷阱。\n• (B) 原字重現／一字多義陷阱：volume 在此為「音量」而非「數量」。\n• (D) 音近字陷阱：supply 與 supplier 字根相同、發音相近，且答非所問（地點）。",
+  },
+  {
+    id: 'offline-3', source: 'offline', part: 'Part 3', topic: '原料延遲與產線調度', topicKey: '工程製造與供應鏈',
+    segments: [
+      { speaker: 'Man', gender: 'male', text: 'Hi, Linda. I just got off the phone with our resin supplier in Busan. The shipment we were expecting on Monday has been held up at customs.', zh: '嗨，Linda。我剛和釜山的樹脂供應商通完電話。我們原本預計週一到的貨被卡在海關了。' },
+      { speaker: 'Woman', gender: 'female', text: "That's a problem. Line 3 is scheduled to start the new dashboard panel run on Tuesday. Do we have enough material in stock to cover the first shift?", zh: '這就麻煩了。3 號產線預定週二開始生產新的儀表板面板。我們的庫存材料夠第一班使用嗎？' },
+      { speaker: 'Man', gender: 'male', text: 'Unfortunately, only about half of what we would need. However, the Ohio plant has a surplus of the same grade, and they said they could truck it over overnight.', zh: '很遺憾，只有需求量的一半左右。不過，俄亥俄廠有同等級材料的過剩庫存，他們說可以連夜用卡車運過來。' },
+      { speaker: 'Woman', gender: 'female', text: "Actually, rather than paying for an overnight truck, let's push the run back by one day and have Line 3 handle the bracket order first. That way, nothing sits idle.", zh: '其實與其花錢請卡車連夜運送，不如把這批生產延後一天，先讓 3 號產線處理支架的訂單。這樣就不會有任何閒置。' },
+    ],
+    question: 'What does the woman suggest doing?',
+    options: ['Contacting a customs broker', 'Rearranging a production schedule', 'Paying for expedited shipping', 'Switching to a different grade of material'],
+    answerIndex: 1,
+    translation: '問題：女子建議做什麼？\n(A) 聯絡報關行\n(B) 重新安排生產排程\n(C) 支付加急運費\n(D) 改用不同等級的材料',
+    explanation: '【考點】轉折詞 Actually 之後才是女子真正的建議：延後生產一天，先做支架訂單。\n\n【同義替換對照】\n• push the run back by one day + have Line 3 handle the bracket order first ↔ Rearranging a production schedule\n• truck it over overnight（連夜卡車運送）↔ expedited shipping（加急運送）\n\n【干擾選項陷阱分析】\n• (A) 原字重現陷阱：對話提到 customs，但沒有人建議聯絡報關行。\n• (C) 立場陷阱：連夜運送是「男子」轉述的方案，已被女子以 Actually 否決。\n• (D) 原字重現陷阱：對話說的是 the same grade（同等級），與「不同等級」相反。',
+  },
+  {
+    id: 'offline-4', source: 'offline', part: 'Part 3', topic: '系統上線延誤客訴', topicKey: '專案進度與客訴處理',
+    segments: [
+      { speaker: 'Woman', gender: 'female', text: "Kevin, Hartwell Logistics just emailed again about the tracking dashboard. They're frustrated that the go-live date keeps slipping.", zh: 'Kevin，Hartwell 物流又寄信來詢問追蹤儀表板的事了。他們對上線日期一再延後感到很不滿。' },
+      { speaker: 'Man', gender: 'male', text: 'I know. The data migration took longer than we projected. As a matter of fact, the last batch only finished this morning.', zh: '我知道。資料轉移花的時間比我們預估的久。事實上，最後一批今天早上才完成。' },
+      { speaker: 'Woman', gender: 'female', text: "Well, they've asked whether we'd cover part of the extra consulting hours their team had to put in because of the delay.", zh: '嗯，他們詢問我們是否願意負擔一部分他們團隊因延誤而額外投入的顧問時數費用。' },
+      { speaker: 'Man', gender: 'male', text: "On second thought, instead of arguing over hours, why don't we offer them three months of premium support free of charge? That should smooth things over.", zh: '我再想了一下，與其爭論時數，不如免費提供他們三個月的進階支援服務？這樣應該能緩和局面。' },
+    ],
+    question: 'What does the man propose?',
+    options: ['Reimbursing a client for consulting fees', 'Providing a complimentary service upgrade', 'Extending a project deadline', 'Hiring additional data specialists'],
+    answerIndex: 1,
+    translation: '問題：男子提議什麼？\n(A) 補償客戶的顧問費用\n(B) 提供免費的服務升級\n(C) 延長專案期限\n(D) 增聘資料專員',
+    explanation: '【考點】轉折語 On second thought 後是男子的最終提議：免費提供三個月進階支援。\n\n【同義替換對照】\n• free of charge（免費）↔ complimentary（免費贈送的）\n• premium support（進階支援）↔ service upgrade（服務升級）\n\n【干擾選項陷阱分析】\n• (A) 立場陷阱：補貼顧問時數是「客戶」的要求，男子以 instead of arguing over hours 迴避。\n• (C) 聯想陷阱：對話提到 go-live date keeps slipping，但沒有提議延長期限。\n• (D) 原字重現陷阱：data migration 中的 data 被拿來包裝錯誤選項。',
+  },
+  {
+    id: 'offline-5', source: 'offline', part: 'Part 4', topic: '家具訂單語音留言', topicKey: '綜合商務',
+    segments: [
+      { speaker: 'Narrator', gender: 'male', text: 'Hello, Ms. Patel, this is Greg Moreno from Brightline Office Interiors returning your call about the conference room furniture.', zh: '您好，Patel 女士，我是 Brightline 辦公室室內設計的 Greg Moreno，回覆您關於會議室家具的來電。' },
+      { speaker: 'Narrator', gender: 'male', text: "I'm afraid the walnut tables you selected have been discontinued by the manufacturer.", zh: '很抱歉，您選的胡桃木桌已經被製造商停產了。' },
+      { speaker: 'Narrator', gender: 'male', text: "However, we do have a nearly identical oak model in our warehouse, and since this is our mistake, we'll waive the delivery fee entirely.", zh: '不過，我們倉庫裡有一款幾乎一模一樣的橡木款式，而且由於這是我們的疏失，我們會全額免除運費。' },
+      { speaker: 'Narrator', gender: 'male', text: 'In the meantime, please call me back by Thursday so that we can keep your installation date of March third.', zh: '在此同時，請於週四前回電給我，好讓我們維持您三月三日的安裝日期。' },
+    ],
+    question: 'What does the speaker offer to do?',
+    options: ['Refund a deposit', 'Ship an order at no extra cost', 'Reschedule an installation', 'Order a custom walnut table'],
+    answerIndex: 1,
+    translation: '問題：說話者提議做什麼？\n(A) 退還訂金\n(B) 免費運送訂單\n(C) 重新安排安裝時間\n(D) 訂製胡桃木桌',
+    explanation: '【考點】轉折詞 However 之後是關鍵資訊：提供替代款式並免除運費。\n\n【同義替換對照】\n• waive the delivery fee entirely（全額免除運費）↔ Ship an order at no extra cost（免費運送）\n\n【干擾選項陷阱分析】\n• (A) 聯想陷阱：有提到「我們的疏失」，容易聯想到退款，但並未提及訂金。\n• (C) 原字重現陷阱：installation date 是要「維持」而非重新安排。\n• (D) 原字重現陷阱：walnut 已停產，正好相反。',
+  },
+];
+
+/* ============================== Gemini 批次出題引擎（極致省額度） ============================== */
+function buildBatchPrompt(batchSize, targetPart, topicObj) {
+  const partInstruction = targetPart === 'all' ? 'ALL' : `ONLY ${targetPart} (every one of the ${batchSize} items MUST be ${targetPart})`;
+  const topicFilter = `${topicObj.key} — ${topicObj.en}`;
+  const pool = topicObj.key === '綜合商務' ? TOPICS.flatMap(t => t.seeds) : topicObj.seeds;
+  const ideas = shuffle(pool).slice(0, batchSize).join('; ');
+  return `You are an elite TOEIC test developer specializing in 800+ to 990-level Listening Comprehension items.
+Generate a JSON array of EXACTLY ${batchSize} brand-new, completely distinct TOEIC listening questions in ONE response.
+
+PARAMETERS:
+- Part Distribution: ${partInstruction}
+  (If "ALL", mix roughly 30% Part 2, 40% Part 3, and 30% Part 4.)
+- Workplace Theme: ${topicFilter}
+- Micro-scenario ideas (use each at most once; invent fresh ones as needed): ${ideas}
+- Diversity Mandate: Every item MUST use a DIFFERENT micro-scenario, distinct names/roles, unique vocabulary, and evenly distributed "answerIndex" values (0, 1, 2, 3) across the batch. Never repeat traps or scenarios within the same batch.
+
+STRICT TOEIC 800+ DIFFICULTY RULES:
+1. Part 2 (Question-Response):
+   - 1 speaker ("Man" or "Woman", with gender "male" or "female"), 1 natural workplace question or statement.
+   - Set "question" strictly to: "Listen carefully and choose the best response."
+   - 4 options ("A. ", "B. ", "C. ", "D. ").
+   - Correct answer MUST be an **Indirect Response** (prerequisite condition, obstacle, counter-question, or implied refusal).
+   - Distractors MUST include phonetic/homophone traps, word-repetition traps, or wrong Wh-word associations.
+2. Part 3 (Short Conversations):
+   - Realistic 4-turn dialogue between "Man" (male) and "Woman" (female).
+   - Must naturally include contrast/pivot markers ("actually", "unfortunately", "however", "as a matter of fact", "on second thought") where key info pivots.
+   - Correct option MUST NOT copy exact audio words; MUST use high-level **Paraphrasing**.
+3. Part 4 (Short Talks):
+   - Realistic 3-to-4 sentence business monologue spoken by "Narrator".
+   - Must include pivot transitions ("however", "unfortunately", "as a matter of fact", "in the meantime").
+   - Correct option MUST use advanced **Paraphrasing** and never verbatim audio wording.
+
+TOKEN-EFFICIENT OUTPUT RULES (CRITICAL FOR BATCH GENERATION):
+- Output strictly valid JSON matching the schema: { "questions": [ ... ] }.
+- Every segment MUST include concise, accurate Traditional Chinese in "zh".
+- Provide concise Traditional Chinese translations for the question ("questionZh") and the 4 options ("optionsZh") instead of repeating the full dialogue translation.
+- Keep "explanation" high-density and concise in Traditional Chinese (繁體中文, max 120 Chinese characters per item), formatted strictly as:
+  「同義替換／核心邏輯：...｜干擾陷阱：...」`;
+}
+
+const ITEM_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    part: { type: 'STRING', enum: ['Part 2', 'Part 3', 'Part 4'] },
+    topic: { type: 'STRING' },
+    segments: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          speaker: { type: 'STRING' },
+          gender: { type: 'STRING', enum: ['male', 'female'] },
+          text: { type: 'STRING' },
+          zh: { type: 'STRING' },
+        },
+        required: ['speaker', 'gender', 'text', 'zh'],
+        propertyOrdering: ['speaker', 'gender', 'text', 'zh'],
+      },
+    },
+    question: { type: 'STRING' },
+    questionZh: { type: 'STRING' },
+    options: { type: 'ARRAY', items: { type: 'STRING' }, minItems: 4, maxItems: 4 },
+    optionsZh: { type: 'ARRAY', items: { type: 'STRING' }, minItems: 4, maxItems: 4 },
+    answerIndex: { type: 'INTEGER' },
+    explanation: { type: 'STRING' },
+  },
+  required: ['part', 'topic', 'segments', 'question', 'questionZh', 'options', 'optionsZh', 'answerIndex', 'explanation'],
+  propertyOrdering: ['part', 'topic', 'segments', 'question', 'questionZh', 'options', 'optionsZh', 'answerIndex', 'explanation'],
+};
+const batchSchema = (n) => ({
+  type: 'OBJECT',
+  properties: { questions: { type: 'ARRAY', items: ITEM_SCHEMA, minItems: n, maxItems: n } },
+  required: ['questions'],
+});
+
+class ApiError extends Error {
+  constructor(msg, info) { super(msg); Object.assign(this, { status: 0, perDay: false, retryMs: 0 }, info || {}); }
+}
+// 依模型給予適度的思考設定，避免批次 10 題時思考過久而逾時
+function thinkingFor(model) {
+  if (/^gemini-3(\.\d+)?-flash(?!.*(image|tts))/.test(model)) return { thinkingLevel: 'low' };
+  if (/^gemini-2\.5-flash$/.test(model)) return { thinkingBudget: 2048 };
+  return null;
+}
+async function callGemini({ apiKey, model, prompt, schema, timeoutMs = 180000, maxOutputTokens }) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers['x-goog-api-key'] = apiKey; // 留空時不帶金鑰，交由雲端環境自動授權
+  const generationConfig = { temperature: 1.0 };
+  if (schema) {
+    generationConfig.responseMimeType = 'application/json';
+    generationConfig.responseSchema = schema;
+    generationConfig.maxOutputTokens = maxOutputTokens || 32768;
+    const th = thinkingFor(model); if (th) generationConfig.thinkingConfig = th;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let res, txt;
+  try {
+    res = await fetch(url, { method: 'POST', headers, signal: ctrl.signal,
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig }) });
+    txt = await res.text();
+  } catch (e) {
+    throw new ApiError(e.name === 'AbortError' ? '請求逾時（可把單次題數調低）' : '網路連線失敗：' + e.message, { status: 0 });
+  } finally { clearTimeout(timer); }
+  let data; try { data = JSON.parse(txt); } catch (e) { throw new ApiError(`HTTP ${res.status}：無法解析伺服器回應`, { status: res.status }); }
+  if (!res.ok) {
+    const err = data?.error || {};
+    let perDay = false, retryMs = 0;
+    (err.details || []).forEach(d => {
+      (d.violations || []).forEach(v => { if (/PerDay/i.test(v.quotaId || '') || /per.?day/i.test(v.quotaMetric || '')) perDay = true; });
+      if (d.retryDelay) retryMs = (parseFloat(d.retryDelay) || 0) * 1000;
+    });
+    if (res.status === 429 && /per day|daily/i.test(err.message || '')) perDay = true;
+    throw new ApiError(`HTTP ${res.status}：${err.message || txt.slice(0, 200)}`, { status: res.status, perDay, retryMs });
+  }
+  const cand = data?.candidates?.[0];
+  const parts = cand?.content?.parts || [];
+  const text = parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+  if (!text) throw new ApiError('模型未回傳內容（' + (cand?.finishReason || data?.promptFeedback?.blockReason || 'unknown') + '）', { status: -1 });
+  return { text, finishReason: cand?.finishReason };
+}
+
+function normalizeQuestion(q, meta) {
+  const part = ['Part 2', 'Part 3', 'Part 4'].includes(q.part) ? q.part : (meta.part !== 'all' ? meta.part : 'Part 3');
+  let segs = Array.isArray(q.segments) ? q.segments.filter(s => s && String(s.text || '').trim()) : [];
+  if (!segs.length) throw new Error('AI 題目缺少語音腳本');
+  segs = segs.map(s => {
+    const sp = String(s.speaker || '').trim() || (part === 'Part 4' ? 'Narrator' : 'Speaker');
+    let g = String(s.gender || '').toLowerCase();
+    if (/^(wo|female)/i.test(sp)) g = 'female'; else if (/^(man|male)\b/i.test(sp)) g = 'male';
+    if (g !== 'male' && g !== 'female') g = 'female';
+    return { speaker: sp, gender: g, text: String(s.text).trim(), zh: String(s.zh || '').trim() };
+  });
+  const stripLetter = (o) => String(o || '').replace(/^\s*\(?[A-Da-d][.)：:]\s*/, '').trim();
+  const opts = Array.isArray(q.options) ? q.options.map(stripLetter) : [];
+  if (opts.length !== 4 || opts.some(o => !o)) throw new Error('AI 題目選項格式不正確');
+  const optsZh = Array.isArray(q.optionsZh) && q.optionsZh.length === 4 ? q.optionsZh.map(stripLetter) : [];
+  let ai = q.answerIndex;
+  if (typeof ai === 'string') ai = /^[A-D]$/i.test(ai.trim()) ? 'ABCD'.indexOf(ai.trim().toUpperCase()) : parseInt(ai, 10);
+  if (!(ai >= 0 && ai <= 3)) throw new Error('AI 題目正解索引不正確');
+  return {
+    id: 'ai-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+    source: 'ai', part, topicKey: meta.topicKey, model: meta.model,
+    topic: (String(q.topic || '').replace(meta.topicKey, '').replace(/^[\s—\-–:：|]+/, '').split(/\s[—–]\s|\(/)[0].trim()) || meta.topicKey,
+    segments: segs,
+    question: part === 'Part 2' ? 'Listen carefully and choose the best response.' : String(q.question || '').trim(),
+    questionZh: String(q.questionZh || '').trim(),
+    options: opts, optionsZh: optsZh, answerIndex: ai,
+    explanation: String(q.explanation || ''),
+    createdAt: Date.now(),
+  };
+}
+// 解析批次回應：逐題驗證，壞題略過、好題保留（即使被截斷也盡量救回完整的題目）
+function normalizeBatch(text, meta) {
+  const s = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  let items;
+  try {
+    const data = JSON.parse(s);
+    items = Array.isArray(data) ? data : (data.questions || []);
+  } catch (e) {
+    items = salvageItems(s);
+    if (!items.length) throw new ApiError('AI 回傳的 JSON 不完整（可能被截斷，可把單次題數調低）', { status: -1 });
+  }
+  const out = [];
+  items.forEach(it => { try { out.push(normalizeQuestion(it, meta)); } catch (e) { /* 略過壞題 */ } });
+  return out;
+}
+function salvageItems(s) {
+  const start = s.indexOf('[');
+  if (start < 0) return [];
+  const items = []; let depth = 0, inStr = false, esc = false, objStart = -1;
+  for (let i = start + 1; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === '{') { if (depth === 0) objStart = i; depth++; }
+    else if (c === '}') { depth--; if (depth === 0 && objStart >= 0) { try { items.push(JSON.parse(s.slice(objStart, i + 1))); } catch (e) {} objStart = -1; } }
+    else if (c === ']' && depth === 0) break;
+  }
+  return items;
+}
+const isValidQ = (q) => q && q.id && Array.isArray(q.segments) && q.segments.length && Array.isArray(q.options) && q.options.length === 4;
+
+/* 模型額度狀態：429 每日額度 → 今日停用；429 每分鐘 → 短暫冷卻；404 → 不可用 */
+function freshModelStatus(s) { const d = ptDate(); return (!s || s.date !== d) ? { date: d, models: {} } : s; }
+function modelState(st, m) {
+  const e = st.models[m];
+  if (!e) return { usable: true, label: '✓ 可用', cls: 'text-emerald-600' };
+  if (e.state === 'cooldown') {
+    if (Date.now() >= e.until) return { usable: true, label: '✓ 可用', cls: 'text-emerald-600' };
+    return { usable: false, label: `⏳ 冷卻至 ${new Date(e.until).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`, cls: 'text-amber-600' };
+  }
+  if (e.state === 'exhausted') return { usable: false, label: '⛔ 今日額度已用完', cls: 'text-rose-600' };
+  return { usable: false, label: '✗ 模型不可用', cls: 'text-slate-400' };
+}
+function freshUsage(u) { const d = ptDate(); return (!u || u.date !== d) ? { date: d, total: 0, perModel: {} } : u; }
+
+/* ============================== 語音工具 ============================== */
+const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
+const ACCENTS = [
+  { key: 'US', label: '🇺🇸 美式', lang: 'en-US' },
+  { key: 'UK', label: '🇬🇧 英式', lang: 'en-GB' },
+  { key: 'AU', label: '🇦🇺 澳式', lang: 'en-AU' },
+  { key: 'random', label: '🎲 隨機考場口音', lang: null },
+];
+const ACCENT_LANG = { US: 'en-US', UK: 'en-GB', AU: 'en-AU' };
+const normLang = (l) => String(l || '').replace('_', '-').toLowerCase();
+
+function scoreVoice(v) {
+  const n = v.name; let s = 0;
+  if (/Natural/i.test(n)) s += 50;
+  if (/Online/i.test(n)) s += 40;
+  if (/Neural/i.test(n)) s += 40;
+  if (/Google/i.test(n)) s += 30;
+  if (/Enhanced/i.test(n)) s += 25;
+  if (/Premium/i.test(n)) s += 25;
+  return s;
+}
+const FEMALE_RE = /\b(female|woman|aria|jenny|sonia|libby|maisie|natasha|michelle|ana|emma|ava|samantha|karen|serena|moira|tessa|zira|hazel|susan|catherine|clara|nancy|sara|ashley|amber|cora|elizabeth|monica|joanna|salli|kimberly|kendra|ivy|olivia|amy|mia|freya|abbi|bella|hollie|annette|carly|elsie|kim|tina|kylie|heather|linda|allison|victoria|fiona|veena|nicky|kathy|jane|leah|luna|molly|imogen|isla|ellie|grace|sophie|lily|zoe|evelyn|emily|jessa|neerja|rosa)\b/i;
+const MALE_RE = /\b(male|man|guy|davis|tony|jason|christopher|eric|roger|steffan|andrew|brian|ryan|thomas|oliver|william|daniel|alex|fred|tom|aaron|arthur|gordon|lee|david|mark|george|rishi|duncan|darren|ken|neil|tim|liam|noah|elliot|alfie|ethan|kai|brandon|jacob|ralph|ollie|james|richard|sean|connor|conor|mitchell|nathan|matthew|justin|joey|kevin|stephen|russell|reed|evan|prabhat|wayne)\b/i;
+function voiceGender(v) {
+  if (!v) return null;
+  const n = v.name.replace(/[()\-_,]/g, ' ');
+  if (FEMALE_RE.test(n)) return 'female';
+  if (MALE_RE.test(n)) return 'male';
+  if (/^Google US English\s*$/i.test(v.name)) return 'female';
+  return null;
+}
+function pickVoice(voices, gender, lang, used) {
+  let best = null, bestScore = -Infinity;
+  const target = normLang(lang);
+  for (const v of voices) {
+    const vl = normLang(v.lang);
+    let s = scoreVoice(v);
+    if (target && vl === target) s += 100;
+    const g = voiceGender(v);
+    if (g === gender) s += 60; else if (g) s -= 60;
+    if (used.has(v.voiceURI)) s -= 150;
+    if (s > bestScore) { bestScore = s; best = v; }
+  }
+  return best;
+}
+function voiceEntry(v, gender, lang) {
+  if (!v) return { voice: null, lang: lang || 'en-US', pitch: gender === 'male' ? 0.8 : 1.15 };
+  const vg = voiceGender(v);
+  let pitch = 1;
+  if (vg && vg !== gender) pitch = gender === 'male' ? 0.75 : 1.25;
+  else if (!vg) pitch = gender === 'male' ? 0.9 : 1.08;
+  return { voice: v, lang: v.lang, pitch };
+}
+function assignVoices(q, units, voices, prefs) {
+  const speakers = []; const seen = new Set();
+  units.forEach(u => { if (!seen.has(u.speaker)) { seen.add(u.speaker); speakers.push({ key: u.speaker, gender: u.gender }); } });
+  const accentOf = (key) => prefs.accent === 'random' ? ['US', 'UK', 'AU'][hash(q.id + '|' + key) % 3] : prefs.accent;
+  const map = {}; const used = new Set();
+  const selected = prefs.voiceURI ? voices.find(v => v.voiceURI === prefs.voiceURI) : null;
+  if (selected) {
+    const sg = voiceGender(selected);
+    const main = speakers.filter(s => !s.key.startsWith('__'));
+    const target = (sg && main.find(s => s.gender === sg)) || main[0];
+    if (target) { map[target.key] = voiceEntry(selected, target.gender); used.add(selected.voiceURI); }
+  }
+  speakers.forEach(s => {
+    if (map[s.key]) return;
+    const lang = ACCENT_LANG[accentOf(s.key)] || 'en-US';
+    const v = pickVoice(voices, s.gender, lang, used);
+    if (v) used.add(v.voiceURI);
+    map[s.key] = voiceEntry(v, s.gender, lang);
+  });
+  return map;
+}
+
+/* 只依句末標點 .!? 切句，保留逗號的自然語氣；處理 Mr. / a.m. 等縮寫 */
+const TITLE_ABBR = /\b(Mr|Mrs|Ms|Dr|Prof|St|Mt)\.$/;
+const MID_ABBR = /\b(a\.m|p\.m|etc|e\.g|i\.e|U\.S|U\.K|Inc|Ltd|Co|Corp|No|vs|approx|Dept|Jr|Sr)\.$/i;
+function splitSentences(text) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return [];
+  const pieces = raw.split(/(?<=[.!?]["'”’)\]]*)\s+/);
+  const out = [];
+  for (const p of pieces) {
+    if (out.length) {
+      const prev = out[out.length - 1];
+      if (TITLE_ABBR.test(prev) || (MID_ABBR.test(prev) && /^[a-z0-9$]/.test(p))) { out[out.length - 1] = prev + ' ' + p; continue; }
+    }
+    out.push(p);
+  }
+  return out;
+}
+const opposite = (g) => (g === 'male' ? 'female' : 'male');
+function buildUnits(q, part2Real) {
+  const units = []; let sIdx = 0;
+  q.segments.forEach((seg, segIdx) => {
+    splitSentences(seg.text).forEach(t => units.push({ kind: 'sent', text: t, speaker: seg.speaker, gender: seg.gender, segIdx, sentIdx: sIdx++ }));
+  });
+  const firstG = q.segments[0]?.gender || 'female';
+  if (q.part === 'Part 2') {
+    if (part2Real) q.options.forEach((o, i) => units.push({ kind: 'option', text: `${LETTERS[i]}. ${o}`, speaker: '__responder', gender: opposite(firstG), optIdx: i }));
+  } else if (q.question) {
+    units.push({ kind: 'question', text: q.question, speaker: '__question', gender: opposite(firstG) });
+  }
+  return { units, sentCount: sIdx };
+}
+function gapBetween(a, b) {
+  if (!b) return 0;
+  if (a.kind === 'sent' && b.kind !== 'sent') return 800;
+  if (b.kind === 'option') return 500;
+  return a.speaker === b.speaker ? 60 : 180;
+}
+
+function useVoices() {
+  const [voices, setVoices] = useState([]);
+  useEffect(() => {
+    if (!synth) return;
+    const load = () => {
+      const v = synth.getVoices().filter(v => /^en([-_]|$)/i.test(v.lang));
+      if (v.length) setVoices(v.slice().sort((a, b) => scoreVoice(b) - scoreVoice(a) || a.lang.localeCompare(b.lang) || a.name.localeCompare(b.name)));
+    };
+    load();
+    synth.addEventListener ? synth.addEventListener('voiceschanged', load) : (synth.onvoiceschanged = load);
+    const timers = [250, 800, 2000, 4000].map(ms => setTimeout(load, ms));
+    return () => { timers.forEach(clearTimeout); synth.removeEventListener && synth.removeEventListener('voiceschanged', load); };
+  }, []);
+  return voices;
+}
+
+/* 播放引擎：逐句排程，暫停 = 取消並記住位置（避開瀏覽器 pause() 不穩定的問題） */
+function usePlayer() {
+  const [status, setStatus] = useState('idle'); // idle | playing | paused
+  const [active, setActive] = useState(null);
+  const ctx = useRef({ token: 0, units: [], idx: 0, end: 0, timer: null, watchdog: null, utt: null, rate: 1, resolveVoice: () => ({}) });
+
+  const clearTimers = () => {
+    const c = ctx.current;
+    if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+    if (c.watchdog) { clearTimeout(c.watchdog); c.watchdog = null; }
+  };
+  const run = (token) => {
+    const c = ctx.current;
+    if (token !== c.token) return;
+    if (c.idx > c.end || !c.units[c.idx]) { setStatus('idle'); setActive(null); return; }
+    const u = c.units[c.idx];
+    const { voice, lang, pitch } = c.resolveVoice(u) || {};
+    const utt = new SpeechSynthesisUtterance(u.text);
+    if (voice) utt.voice = voice;
+    utt.lang = (voice && voice.lang) || lang || 'en-US';
+    utt.rate = c.rate; utt.pitch = pitch || 1;
+    c.utt = utt; // 保留參照，避免 Chrome 回收導致 onend 不觸發
+    setActive(c.idx);
+    let done = false;
+    const next = () => {
+      if (done) return; done = true;
+      if (c.watchdog) { clearTimeout(c.watchdog); c.watchdog = null; }
+      if (token !== c.token) return;
+      const cur = c.units[c.idx], nx = c.units[c.idx + 1];
+      c.idx++;
+      if (c.idx > c.end) { setStatus('idle'); setActive(null); return; }
+      c.timer = setTimeout(() => run(token), gapBetween(cur, nx));
+    };
+    utt.onend = next;
+    utt.onerror = (e) => { if (e.error === 'interrupted' || e.error === 'canceled') return; next(); };
+    const words = u.text.split(/\s+/).length;
+    c.watchdog = setTimeout(() => { if (!done && token === c.token) { try { synth.cancel(); } catch (e) {} next(); } }, Math.max(8000, (words * 600) / c.rate + 6000));
+    synth.speak(utt);
+  };
+  const play = useCallback((units, start, end) => {
+    if (!synth) return;
+    const c = ctx.current; c.token++; clearTimers(); synth.cancel();
+    c.units = units; c.idx = start; c.end = end;
+    const token = c.token; setStatus('playing'); setActive(start);
+    c.timer = setTimeout(() => run(token), 60);
+  }, []);
+  const pause = useCallback(() => {
+    const c = ctx.current; c.token++; clearTimers(); if (synth) synth.cancel(); setStatus('paused');
+  }, []);
+  const resume = useCallback(() => {
+    if (!synth) return;
+    const c = ctx.current; c.token++; clearTimers(); synth.cancel();
+    const token = c.token; setStatus('playing');
+    c.timer = setTimeout(() => run(token), 60);
+  }, []);
+  const stop = useCallback(() => {
+    const c = ctx.current; c.token++; clearTimers(); if (synth) synth.cancel(); setStatus('idle'); setActive(null);
+  }, []);
+  return { status, active, play, pause, resume, stop, ctx };
+}
+
+/* 答對／答錯音效 */
+let audioCtx = null;
+function beep(correct) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const t = audioCtx.currentTime;
+    const notes = correct ? [[660, 0], [880, 0.12], [1175, 0.24]] : [[240, 0], [170, 0.18]];
+    notes.forEach(([f, dt]) => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = correct ? 'sine' : 'square'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t + dt);
+      g.gain.exponentialRampToValueAtTime(correct ? 0.25 : 0.08, t + dt + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dt + 0.25);
+      o.connect(g); g.connect(audioCtx.destination); o.start(t + dt); o.stop(t + dt + 0.28);
+    });
+  } catch (e) {}
+}
+
+/* ============================== 初始狀態 ============================== */
+const DEFAULT_PREFS = { part: 'all', topic: '綜合商務', voiceURI: '', accent: 'US', rate: 1.0, blind: true, prefetch: true, part2Real: true, batchSize: DEFAULT_BATCH, modelsOverride: '' };
+const loadPrefs = () => ({ ...DEFAULT_PREFS, ...LS.get(K.prefs, {}) });
+function initState(prefs) {
+  let bank = LS.get(K.bank, null);
+  if (!Array.isArray(bank)) bank = [];
+  if (!LS.get(K.seeded, false)) { bank = OFFLINE_BANK.map(q => ({ ...q })); LS.set(K.seeded, true); }
+  bank = bank.filter(q => isValidQ(q) && !q.done); // 重開網頁時自動刪除已作答的舊題
+  let cur = LS.get(K.current, null);
+  if (!bank.some(q => q.id === cur)) { const nx = pickNext(bank, prefs, null); cur = nx ? nx.id : null; }
+  return { bank, currentId: cur };
+}
+
+/* ============================== 小元件 ============================== */
+function Toggle({ on, onChange, label }) {
+  return (
+    <button type="button" onClick={() => onChange(!on)} className="inline-flex items-center gap-2 text-sm select-none">
+      <span className={`relative inline-block w-10 h-5 rounded-full transition ${on ? 'bg-indigo-600' : 'bg-slate-300'}`}>
+        <span className={`absolute top-0.5 w-4 h-4 bg-white rounded-full shadow transition-all ${on ? 'left-5' : 'left-0.5'}`}></span>
+      </span>
+      {label && <span>{label}</span>}
+    </button>
+  );
+}
+function Stat({ label, value, sub, color }) {
+  return (
+    <div className="bg-white/10 rounded-xl px-4 py-3 text-center">
+      <div className={`text-2xl font-bold ${color || ''}`}>{value}</div>
+      <div className="text-xs text-indigo-100 mt-0.5">{label}{sub && <span className="opacity-70"> {sub}</span>}</div>
+    </div>
+  );
+}
+const speakerLabel = (sp) => /^wo/i.test(sp) ? `👩 ${sp}` : /^man/i.test(sp) ? `👨 ${sp}` : /narrat/i.test(sp) ? `🎙️ ${sp}` : `🗣️ ${sp}`;
+
+/* ============================== 主程式 ============================== */
+function App() {
+  const voices = useVoices();
+  const [prefs, setPrefs] = useState(loadPrefs);
+  const initRef = useRef(null);
+  if (!initRef.current) initRef.current = initState(prefs);
+  const [bank, setBank] = useState(initRef.current.bank);
+  const [currentId, setCurrentId] = useState(initRef.current.currentId);
+  const [selected, setSelected] = useState(null);
+  const [stats, setStats] = useState(() => ({ total: 0, correct: 0, streak: 0, best: 0, ...LS.get(K.stats, {}) }));
+  const [savedKey, setSavedKey] = useState(() => LS.get(K.apiKey, ''));
+  const [draftKey, setDraftKey] = useState(() => LS.get(K.apiKey, ''));
+  const [showKey, setShowKey] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [testMsg, setTestMsg] = useState('');
+  const [waiting, setWaiting] = useState(initRef.current.currentId == null);
+  const [gen, setGen] = useState({ busy: false, mode: null, msg: '', error: null, retryAt: 0 });
+  const [fgError, setFgError] = useState(null);
+  const [genTick, setGenTick] = useState(0);
+  const [cursor, setCursor] = useState(0);
+  const [nowTs, setNowTs] = useState(Date.now());
+  const genBusyRef = useRef(false), cooldownRef = useRef(0), failRef = useRef(0);
+  const [modelStatus, setModelStatus] = useState(() => freshModelStatus(LS.get(K.modelStatus, null)));
+  const [usage, setUsage] = useState(() => freshUsage(LS.get(K.usage, null)));
+  const [modelsDraft, setModelsDraft] = useState(() => (loadPrefs().modelsOverride || CONFIG_MODELS.join(', ')));
+  const modelStatusRef = useRef(modelStatus);
+  const modelList = parseModels(prefs.modelsOverride).length ? parseModels(prefs.modelsOverride) : CONFIG_MODELS;
+  const liveStatus = freshModelStatus(modelStatus);
+  const nextModel = modelList.find(m => modelState(liveStatus, m).usable) || null;
+  const todayUsage = freshUsage(usage);
+
+  const apiKey = (savedKey || '').trim() || (CFG.apiKey || '').trim();
+  const keySource = (savedKey || '').trim() ? '網頁設定' : (CFG.apiKey || '').trim() ? 'config.js' : '未設定（使用雲端環境自動授權）';
+  const updPrefs = (patch) => setPrefs(p => ({ ...p, ...patch }));
+
+  /* ---------- 永久保存 ---------- */
+  useEffect(() => { LS.set(K.bank, bank.slice(-80)); }, [bank]);
+  useEffect(() => { LS.set(K.modelStatus, modelStatus); modelStatusRef.current = modelStatus; }, [modelStatus]);
+  useEffect(() => { LS.set(K.usage, usage); }, [usage]);
+  useEffect(() => { LS.set(K.current, currentId); }, [currentId]);
+  useEffect(() => { LS.set(K.prefs, prefs); }, [prefs]);
+  useEffect(() => { LS.set(K.stats, stats); }, [stats]);
+
+  const current = bank.find(q => q.id === currentId) || null;
+  const answered = selected != null;
+  const { units, sentCount } = useMemo(() => current ? buildUnits(current, prefs.part2Real) : { units: [], sentCount: 0 }, [current?.id, prefs.part2Real]);
+  const voiceMap = useMemo(() => current ? assignVoices(current, units, voices, prefs) : {}, [current?.id, units, voices, prefs.voiceURI, prefs.accent]);
+
+  /* ---------- 播放器 ---------- */
+  const player = usePlayer();
+  player.ctx.current.rate = prefs.rate;
+  player.ctx.current.resolveVoice = (u) => voiceMap[u.speaker] || { voice: null, lang: 'en-US', pitch: 1 };
+  const playingUnits = player.ctx.current.units;
+  const activeUnit = player.active != null ? playingUnits[player.active] : null;
+  const activeSent = activeUnit && activeUnit.kind === 'sent' && playingUnits === units ? activeUnit.sentIdx : null;
+  const activeOpt = activeUnit && activeUnit.kind === 'option' ? activeUnit.optIdx : null;
+  const activeQuestion = activeUnit && activeUnit.kind === 'question';
+
+  useEffect(() => { if (activeSent != null) setCursor(activeSent); }, [activeSent]);
+  useEffect(() => { player.stop(); setCursor(0); }, [currentId]);
+  useEffect(() => () => player.stop(), []);
+
+  const playAll = () => units.length && player.play(units, 0, units.length - 1);
+  const togglePlay = () => {
+    if (!current) return;
+    if (player.status === 'playing') player.pause();
+    else if (player.status === 'paused') player.resume();
+    else playAll();
+  };
+  const playSentence = (i) => {
+    if (!sentCount) return;
+    const n = Math.max(0, Math.min(sentCount - 1, i));
+    const idx = units.findIndex(u => u.kind === 'sent' && u.sentIdx === n);
+    setCursor(n);
+    if (idx >= 0) player.play(units, idx, idx);
+  };
+  const playQuestion = () => { const idx = units.findIndex(u => u.kind === 'question'); if (idx >= 0) player.play(units, idx, idx); };
+  const playOptions = () => { const idx = units.findIndex(u => u.kind === 'option'); if (idx >= 0) player.play(units, idx, units.length - 1); };
+
+  /* ---------- AI 批次出題（多模型備援 + 429 額度保護） ---------- */
+  const markModel = (st, model, entry, msg) => {
+    const next = { ...st, models: { ...st.models, [model]: { ...entry, msg: String(msg || '').slice(0, 200), at: Date.now() } } };
+    modelStatusRef.current = next; setModelStatus(next);
+    return next;
+  };
+  const bumpUsage = (model) => setUsage(u => {
+    const base = freshUsage(u);
+    return { ...base, total: base.total + 1, perModel: { ...base.perModel, [model]: (base.perModel[model] || 0) + 1 } };
+  });
+
+  const generate = async (mode) => {
+    if (genBusyRef.current) return;          // 同一時間最多只有 1 個進行中的請求
+    genBusyRef.current = true;
+    const part = prefs.part;
+    const n = prefs.batchSize || DEFAULT_BATCH;
+    const topicObj = TOPICS.find(t => t.key === prefs.topic) || TOPICS[0];
+    let st = freshModelStatus(modelStatusRef.current);
+    if (st !== modelStatusRef.current) { modelStatusRef.current = st; setModelStatus(st); }
+    let lastErr = null, added = 0, usedModel = null, skipped = 0;
+    try {
+      for (const model of modelList) {
+        if (!modelState(st, model).usable) continue;
+        setGen(g => ({ ...g, busy: true, mode, model, error: null,
+          msg: `${mode === 'foreground' ? 'AI 正在批次出題' : '背景補題'}：${n} 題・${part === 'all' ? '混合題型' : part}・${topicObj.key}（${model}）` }));
+        bumpUsage(model);
+        try {
+          const { text } = await callGemini({ apiKey, model, prompt: buildBatchPrompt(n, part, topicObj), schema: batchSchema(n) });
+          const qs = normalizeBatch(text, { part, topicKey: topicObj.key, model });
+          if (!qs.length) throw new ApiError('AI 回傳的題目格式皆無效', { status: -1 });
+          skipped = Math.max(0, n - qs.length);
+          setBank(b => [...b, ...qs]);
+          added = qs.length; usedModel = model;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (e.status === 429) {
+            // 額度用完：絕不重試同一模型，直接換下一個
+            st = markModel(st, model, e.perDay ? { state: 'exhausted' } : { state: 'cooldown', until: Date.now() + Math.max(60000, e.retryMs || 0) }, e.message);
+            continue;
+          }
+          if (e.status === 404 || (e.status === 400 && /not found|not supported|unsupported|thinking/i.test(e.message))) {
+            st = markModel(st, model, { state: 'unavailable' }, e.message);
+            continue;
+          }
+          if (e.status >= 500) continue;   // 伺服器忙碌：改用下一個模型
+          break;                           // 金鑰錯誤、網路、格式問題：不浪費其他模型額度
+        }
+      }
+      if (added) {
+        failRef.current = 0; cooldownRef.current = 0;
+        setGen({ busy: false, mode: null, model: usedModel, error: null, retryAt: 0,
+          msg: `✓ 已用 ${usedModel} 補進 ${added} 題${skipped ? `（${skipped} 題格式不符已略過）` : ''}` });
+        setFgError(null);
+      } else {
+        const noModel = !modelList.some(m => modelState(st, m).usable);
+        let wait, msg;
+        if (noModel) {
+          // 全部模型都在冷卻或已用完：等最早的冷卻結束再試（每日額度要等太平洋時間午夜重置）
+          const untils = Object.values(st.models).filter(e => e.state === 'cooldown').map(e => e.until);
+          wait = untils.length ? Math.max(5000, Math.min(...untils) - Date.now() + 1000) : 0;
+          msg = untils.length ? '所有模型暫時達到速率上限，冷卻結束後自動重試' : '所有模型今日免費額度已用完（太平洋時間午夜，約台灣下午 3–4 點重置）。可先練離線題庫或在設定中加入其他模型';
+        } else {
+          failRef.current++;
+          wait = failRef.current >= 3 ? 0 : Math.min(120000, 30000 * Math.pow(2, failRef.current - 1));
+          msg = (lastErr ? lastErr.message : '未知錯誤') + (failRef.current >= 3 ? '（已連續失敗 3 次，暫停自動補題）' : '');
+        }
+        cooldownRef.current = wait ? Date.now() + wait : (noModel ? 0 : Infinity); // 全部用完時改由「是否有可用模型」把關，跨日自動恢復
+        if (wait) setTimeout(() => { setGenTick(t => t + 1); }, wait + 300);
+        setGen({ busy: false, mode: null, model: null, msg: '', error: msg, retryAt: wait ? Date.now() + wait : 0 });
+        if (mode === 'foreground') setFgError(msg);
+      }
+    } finally {
+      genBusyRef.current = false;
+      setGenTick(t => t + 1);
+    }
+  };
+
+  // 題庫用完時：自動挑下一題，真的沒題才呼叫 AI
+  useEffect(() => {
+    if (!waiting) return;
+    const nx = pickNext(bank, prefs, null);
+    if (nx) { setCurrentId(nx.id); setSelected(null); setWaiting(false); setFgError(null); return; }
+    if (!genBusyRef.current && !fgError) generate('foreground');
+  }, [waiting, bank, prefs.part, prefs.topic, genTick, fgError]);
+
+  // 低水位背景補題：符合篩選的剩餘新題 ≤ 2 題時，才發送「1 次」批次請求
+  const pendingMatch = bank.filter(q => !q.done && q.id !== currentId && matches(q, prefs)).length;
+  const pendingAll = bank.filter(q => !q.done && q.id !== currentId).length;
+  useEffect(() => {
+    if (!prefs.prefetch || waiting || genBusyRef.current) return;
+    if (Date.now() < cooldownRef.current) return;
+    if (pendingMatch > LOW_WATER || pendingAll >= MAX_PENDING) return;
+    if (!nextModel) return;
+    generate('background');
+  }, [prefs.prefetch, waiting, pendingMatch, pendingAll, genTick, prefs.part, prefs.topic, nextModel]);
+
+  useEffect(() => {
+    const t = setInterval(() => setNowTs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  /* ---------- 作答／切題 ---------- */
+  const answer = (i) => {
+    if (!current || answered) return;
+    player.stop();
+    setSelected(i);
+    const ok = i === current.answerIndex;
+    beep(ok);
+    setStats(s => { const streak = ok ? s.streak + 1 : 0; return { total: s.total + 1, correct: s.correct + (ok ? 1 : 0), streak, best: Math.max(s.best, streak) }; });
+    setBank(b => b.map(q => q.id === current.id ? { ...q, done: true } : q));
+  };
+  const goNext = () => {
+    player.stop();
+    const reorder = (b) => {
+      let nb = b.filter(q => !q.done);
+      const cur = nb.find(q => q.id === currentId);
+      if (cur) nb = nb.filter(q => q.id !== currentId).concat([cur]); // 未作答就跳過：移到佇列尾端而非刪除
+      return nb;
+    };
+    const nb = reorder(bank);
+    const nx = pickNext(nb, prefs, currentId);
+    setBank(b => reorder(b));
+    setSelected(null);
+    if (nx) { setCurrentId(nx.id); setWaiting(false); }
+    else { setCurrentId(null); setWaiting(true); setFgError(null); }
+  };
+  const retryNow = () => { cooldownRef.current = 0; failRef.current = 0; setFgError(null); setGen(g => ({ ...g, error: null, retryAt: 0 })); setGenTick(t => t + 1); };
+  const resetModelStatus = () => { const st = { date: ptDate(), models: {} }; modelStatusRef.current = st; setModelStatus(st); retryNow(); };
+  const saveModels = () => {
+    const list = parseModels(modelsDraft);
+    const same = list.join(',') === CONFIG_MODELS.join(',');
+    updPrefs({ modelsOverride: list.length && !same ? list.join(', ') : '' });
+    if (!list.length) setModelsDraft(CONFIG_MODELS.join(', '));
+    setTestMsg('✅ 模型順序已更新'); retryNow();
+  };
+  const reloadOffline = () => {
+    const stamp = Date.now().toString(36);
+    setBank(b => [...b, ...OFFLINE_BANK.map(q => ({ ...q, id: `${q.id}-${stamp}` }))]);
+    setFgError(null);
+  };
+  const resetStats = () => { if (confirm('確定要清除答題戰績嗎？')) setStats({ total: 0, correct: 0, streak: 0, best: 0 }); };
+  const saveKey = () => { const k = draftKey.trim(); LS.set(K.apiKey, k); setSavedKey(k); setTestMsg(k ? '✅ 已儲存到本機瀏覽器' : '已清除網頁金鑰，改用 config.js / 雲端自動授權'); retryNow(); };
+  const testConn = async () => {
+    const model = nextModel || modelList[0];
+    setTestMsg(`⏳ 以 ${model} 測試連線中…（會消耗 1 次額度）`);
+    bumpUsage(model);
+    try {
+      const { text } = await callGemini({ apiKey: draftKey.trim() || apiKey, model, prompt: 'Reply with the single word: OK', timeoutMs: 30000 });
+      setTestMsg(`✅ 連線成功（${model} 回覆：${text.trim().slice(0, 30)}）`);
+    } catch (e) {
+      if (e.status === 429) markModel(freshModelStatus(modelStatusRef.current), model, e.perDay ? { state: 'exhausted' } : { state: 'cooldown', until: Date.now() + Math.max(60000, e.retryMs || 0) }, e.message);
+      setTestMsg('❌ ' + e.message);
+    }
+  };
+  const previewVoice = () => {
+    if (!synth) return;
+    const v = voices.find(x => x.voiceURI === prefs.voiceURI) || pickVoice(voices, 'female', ACCENT_LANG[prefs.accent] || 'en-US', new Set());
+    const u = new SpeechSynthesisUtterance("Thank you for calling Brightline Office Interiors. Unfortunately, the walnut tables have been discontinued; however, we do have an oak model in stock.");
+    if (v) { u.voice = v; u.lang = v.lang; }
+    u.rate = prefs.rate;
+    player.stop(); synth.cancel(); setTimeout(() => synth.speak(u), 60);
+  };
+
+  /* ---------- 鍵盤快捷鍵 ---------- */
+  useEffect(() => {
+    const isField = (t) => { const tag = (t.tagName || '').toLowerCase(); return ['input', 'textarea', 'select'].includes(tag) || t.isContentEditable; };
+    const down = (e) => {
+      if (isField(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.code === 'Space') { e.preventDefault(); if (e.target.blur) e.target.blur(); togglePlay(); return; }
+      const map = { a: 0, b: 1, c: 2, d: 3, '1': 0, '2': 1, '3': 2, '4': 3 };
+      const k = e.key.toLowerCase();
+      if (k in map) { answer(map[k]); return; }
+      if (e.key === 'Enter' && answered) { e.preventDefault(); goNext(); return; }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); playSentence(cursor - 1); }
+      if (e.key === 'ArrowRight') { e.preventDefault(); playSentence(cursor + 1); }
+    };
+    const up = (e) => { if (e.code === 'Space' && !isField(e.target)) e.preventDefault(); };
+    window.addEventListener('keydown', down); window.addEventListener('keyup', up);
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+  });
+
+  /* ---------- 衍生顯示 ---------- */
+  const accuracy = stats.total ? Math.round((stats.correct / stats.total) * 100) : 0;
+  const hideOptText = current && current.part === 'Part 2' && prefs.part2Real && prefs.blind && !answered;
+  const isPlaying = player.status === 'playing';
+  const retrySec = gen.retryAt ? Math.max(0, Math.ceil((gen.retryAt - nowTs) / 1000)) : 0;
+  const voiceRoles = Object.entries(voiceMap).filter(([k]) => !k.startsWith('__'));
+
+  return (
+    <div className="min-h-screen overflow-y-auto pb-16">
+      {/* ===== 頂部儀表板 ===== */}
+      <header className="bg-gradient-to-r from-indigo-700 via-indigo-600 to-violet-600 text-white shadow-lg">
+        <div className="max-w-5xl mx-auto px-4 py-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">🎧 TOEIC 800+ 聽力模擬測驗</h1>
+              <p className="text-indigo-100 text-sm mt-1">AI 無限出題・神經網路語音・單句精聽・盲聽訓練</p>
+            </div>
+            <button onClick={resetStats} className="text-xs bg-white/10 hover:bg-white/20 rounded-lg px-3 py-1.5">↺ 重設戰績</button>
+          </div>
+          <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mt-4">
+            <Stat label="答題總數" value={stats.total} />
+            <Stat label="正確率" value={`${accuracy}%`} sub={`(${stats.correct}/${stats.total})`} color={accuracy >= 80 ? 'text-emerald-300' : ''} />
+            <Stat label="目前連勝" value={`🔥 ${stats.streak}`} />
+            <Stat label="最高紀錄" value={`🏆 ${stats.best}`} />
+            <Stat label="剩餘題庫" value={`📚 ${pendingAll + (current && !answered ? 1 : 0)}`} />
+            <Stat label="今日 API 呼叫" value={`⚡ ${todayUsage.total}`} />
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 mt-5 space-y-4">
+        {/* ===== 篩選與設定 ===== */}
+        <section className="bg-white rounded-2xl shadow-sm p-4 space-y-4">
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-slate-500">題型</span>
+              {PARTS.map(p => (
+                <button key={p.key} onClick={() => updPrefs({ part: p.key })}
+                  className={`px-3 py-1.5 rounded-lg text-sm border transition ${prefs.part === p.key ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white hover:bg-slate-50 border-slate-200'}`}>{p.label}</button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-slate-500">職場情境</span>
+              <select value={prefs.topic} onChange={e => updPrefs({ topic: e.target.value })} className="border border-slate-200 rounded-lg px-3 py-1.5 text-sm bg-white">
+                {TOPICS.map(t => <option key={t.key} value={t.key}>{t.key}</option>)}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            {/* 語音設定 */}
+            <div className="rounded-xl border border-slate-200 p-3 space-y-3">
+              <div className="text-sm font-semibold">🔊 語音設定</div>
+              <div className="flex gap-2">
+                <select value={prefs.voiceURI} onChange={e => updPrefs({ voiceURI: e.target.value })} className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2 py-1.5 text-sm bg-white">
+                  <option value="">自動（依口音與性別挑選最佳音質）</option>
+                  {voices.map(v => (
+                    <option key={v.voiceURI} value={v.voiceURI}>{scoreVoice(v) >= 30 ? '★ 高音質推薦｜' : ''}{v.name} ({v.lang})</option>
+                  ))}
+                </select>
+                <button onClick={previewVoice} className="shrink-0 px-3 py-1.5 rounded-lg text-sm bg-slate-100 hover:bg-slate-200">▶ 試聽</button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {ACCENTS.map(a => (
+                  <button key={a.key} onClick={() => updPrefs({ accent: a.key })}
+                    className={`px-2.5 py-1 rounded-lg text-xs border ${prefs.accent === a.key ? 'bg-violet-600 text-white border-violet-600' : 'bg-white border-slate-200 hover:bg-slate-50'}`}>{a.label}</button>
+                ))}
+              </div>
+              <Toggle on={prefs.part2Real} onChange={v => updPrefs({ part2Real: v })} label="Part 2 真實考場模式（朗讀 A–D 選項，盲聽時隱藏選項文字）" />
+              {voices.length === 0 && <p className="text-xs text-amber-600">尚未偵測到英語聲線，請稍候或改用 Microsoft Edge / Chrome。</p>}
+              {voices.length > 0 && !voices.some(v => scoreVoice(v) >= 40) && <p className="text-xs text-slate-500">💡 使用 Microsoft Edge 開啟可取得最自然的「Online (Natural)」神經網路語音。</p>}
+            </div>
+
+            {/* API 設定 */}
+            <div className="rounded-xl border border-slate-200 p-3 space-y-2">
+              <button onClick={() => setShowSettings(s => !s)} className="w-full flex items-center justify-between text-sm font-semibold">
+                <span>⚙ 設定 API Key／模型</span>
+                <span className="text-xs font-normal text-slate-500">{apiKey ? `🔑 已啟用（來源：${keySource}）` : '未設定'} {showSettings ? '▲' : '▼'}</span>
+              </button>
+              {showSettings && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex gap-2">
+                    <input type={showKey ? 'text' : 'password'} value={draftKey} onChange={e => setDraftKey(e.target.value)}
+                      placeholder={CFG.apiKey ? '留空 = 使用 config.js 內的金鑰' : '貼上 Gemini API Key（留空則使用雲端環境自動授權）'}
+                      className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2 py-1.5 text-sm font-mono" />
+                    <button onClick={() => setShowKey(s => !s)} className="px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-sm">{showKey ? '🙈' : '👁'}</button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-500 shrink-0">單次出題</span>
+                    <select value={prefs.batchSize} onChange={e => updPrefs({ batchSize: parseInt(e.target.value, 10) })} className="border border-slate-200 rounded-lg px-2 py-1 text-sm bg-white">
+                      {BATCH_OPTIONS.map(n => <option key={n} value={n}>{n} 題／次</option>)}
+                    </select>
+                    <span className="text-xs text-slate-400">題數越多越省額度；偶爾逾時可改 8 題</span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-xs text-slate-500">模型優先順序（遇到 429 額度用完自動換下一個，以逗號分隔）</div>
+                    <div className="flex gap-2">
+                      <input value={modelsDraft} onChange={e => setModelsDraft(e.target.value)} className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2 py-1 text-xs font-mono" />
+                      <button onClick={saveModels} className="shrink-0 px-2.5 py-1 rounded-lg text-xs bg-slate-100 hover:bg-slate-200">套用</button>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 border border-slate-200 divide-y divide-slate-200">
+                      {modelList.map((m, i) => {
+                        const s = modelState(liveStatus, m);
+                        return (
+                          <div key={m} className="flex items-center justify-between px-2 py-1 text-xs gap-2">
+                            <span className="font-mono truncate">{i + 1}. {m}{m === nextModel && <span className="ml-1 text-indigo-600 font-sans">◀ 目前使用</span>}</span>
+                            <span className="shrink-0 flex items-center gap-2">
+                              <span className="text-slate-400">今日 {todayUsage.perModel[m] || 0} 次</span>
+                              <span className={s.cls} title={liveStatus.models[m]?.msg || ''}>{s.label}</span>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400">
+                      <span>「今日」以太平洋時間計算（{todayUsage.date}），與 Google 免費額度重置時間一致</span>
+                      <button onClick={resetModelStatus} className="underline">重設模型狀態</button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={saveKey} className="px-3 py-1.5 rounded-lg text-sm bg-indigo-600 text-white hover:bg-indigo-700">儲存</button>
+                    <button onClick={testConn} className="px-3 py-1.5 rounded-lg text-sm bg-slate-100 hover:bg-slate-200">測試連線</button>
+                    <button onClick={reloadOffline} className="px-3 py-1.5 rounded-lg text-sm bg-slate-100 hover:bg-slate-200">＋ 重新載入 5 題離線題庫</button>
+                  </div>
+                  {testMsg && <p className="text-xs break-all">{testMsg}</p>}
+                  <p className="text-xs text-slate-400">金鑰只存在本機瀏覽器（localStorage）與 config.js，不會上傳到其他地方。</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* ===== 低水位背景補題狀態列 ===== */}
+        <section className="bg-white rounded-2xl shadow-sm px-4 py-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+          <Toggle on={prefs.prefetch} onChange={v => updPrefs({ prefetch: v })} label="背景補題" />
+          <div className="flex items-center gap-1">
+            <span className="text-slate-500">待練新題</span>
+            <span className={`font-bold ${pendingMatch > LOW_WATER ? 'text-emerald-600' : 'text-amber-600'}`}>{pendingMatch}</span>
+            <span className="text-slate-400 text-xs">（≤ {LOW_WATER} 題時自動補 {prefs.batchSize} 題・題庫共 {pendingAll} 題）</span>
+          </div>
+          <div className="flex items-center gap-1 text-xs">
+            <span className="text-slate-500">模型</span>
+            <span className={`font-mono px-1.5 py-0.5 rounded ${nextModel ? 'bg-indigo-50 text-indigo-700' : 'bg-rose-50 text-rose-600'}`}>{gen.busy && gen.model ? gen.model : (nextModel || '無可用模型')}</span>
+            <span className="text-slate-400">・今日 {todayUsage.total} 次</span>
+          </div>
+          <div className="flex-1 min-w-[220px] text-slate-600">
+            {gen.busy ? <span><span className="spin">⏳</span> {gen.msg}…</span>
+              : gen.error ? <span className="text-rose-600">⚠ {gen.error}{retrySec > 0 && `（${retrySec} 秒後自動重試）`} <button onClick={retryNow} className="underline ml-1">立即重試</button></span>
+              : !prefs.prefetch ? <span className="text-slate-400">背景補題已關閉，題庫用完時才會即時出題</span>
+              : pendingMatch > LOW_WATER ? <span className="text-emerald-600">✓ 題庫充足，暫不消耗 API 額度{gen.msg ? `（${gen.msg}）` : ''}</span>
+              : <span>{gen.msg || '待命中'}</span>}
+          </div>
+        </section>
+
+        {/* ===== 題目卡 ===== */}
+        {!current ? (
+          <section className="bg-white rounded-2xl shadow-sm p-10 text-center space-y-4">
+            {fgError ? (
+              <>
+                <div className="text-4xl">😵</div>
+                <p className="text-rose-600 font-semibold">AI 出題失敗</p>
+                <p className="text-sm text-slate-500 break-all">{fgError}</p>
+                <div className="flex justify-center gap-2">
+                  <button onClick={retryNow} className="px-4 py-2 rounded-lg bg-indigo-600 text-white">重試</button>
+                  <button onClick={reloadOffline} className="px-4 py-2 rounded-lg bg-slate-100">改做離線題庫</button>
+                  <button onClick={() => setShowSettings(true)} className="px-4 py-2 rounded-lg bg-slate-100">檢查 API 設定</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="text-5xl spin">🎧</div>
+                <p className="font-semibold">AI 正在一次批次生成 {prefs.batchSize} 題 TOEIC 800+ 新題目…</p>
+                <p className="text-sm text-slate-500">批次出題約需 30–90 秒（1 次請求 = {prefs.batchSize} 題，最省額度）；之後題庫剩 {LOW_WATER} 題時會在背景自動補題。</p>
+              </>
+            )}
+          </section>
+        ) : (
+          <section className="bg-white rounded-2xl shadow-sm overflow-hidden">
+            <div className="px-5 pt-5 flex flex-wrap items-center gap-2 text-xs">
+              <span className="px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-700 font-bold">{current.part}</span>
+              <span className="px-2.5 py-1 rounded-full bg-violet-100 text-violet-700">{current.topicKey}</span>
+              <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">{current.topic}</span>
+              <span className={`px-2.5 py-1 rounded-full ${current.source === 'ai' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{current.source === 'ai' ? '✨ AI 生成' : '📦 離線題庫'}</span>
+            </div>
+
+            {/* ----- 播放器 ----- */}
+            <div className="m-5 rounded-2xl bg-slate-900 text-white p-4 space-y-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={togglePlay} className="w-28 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 font-bold">
+                  {isPlaying ? '⏸ 暫停' : player.status === 'paused' ? '▶ 繼續' : '▶ 播放'}
+                </button>
+                <button onClick={playAll} className="px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm">↻ 重聽整題</button>
+                {current.part !== 'Part 2' && <button onClick={playQuestion} className="px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm">❓ 只聽題幹</button>}
+                {current.part === 'Part 2' && prefs.part2Real && <button onClick={playOptions} className="px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm">🔤 只聽選項</button>}
+                <div className={`wave text-indigo-300 ${isPlaying ? 'on' : ''}`}><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+                <div className="ml-auto flex items-center gap-1 text-sm">
+                  <span className="text-slate-400 mr-1">語速</span>
+                  {[0.85, 1.0, 1.15].map(r => (
+                    <button key={r} onClick={() => updPrefs({ rate: r })} className={`px-2.5 py-1 rounded-lg ${prefs.rate === r ? 'bg-violet-500' : 'bg-white/10 hover:bg-white/20'}`}>{r.toFixed(2).replace(/0$/, '')}x</button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 單句精聽 */}
+              {sentCount > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-sm border-t border-white/10 pt-3">
+                  <span className="text-slate-400">單句精聽</span>
+                  <button onClick={() => playSentence(cursor - 1)} disabled={cursor <= 0} className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-30">⏮ 上一句</button>
+                  <button onClick={() => playSentence(cursor)} className="px-3 py-1 rounded-lg bg-indigo-500/80 hover:bg-indigo-500">🔁 只聽第 {cursor + 1} 句</button>
+                  <button onClick={() => playSentence(cursor + 1)} disabled={cursor >= sentCount - 1} className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-30">下一句 ⏭</button>
+                  <div className="flex flex-wrap gap-1 ml-1">
+                    {Array.from({ length: sentCount }, (_, i) => (
+                      <button key={i} onClick={() => playSentence(i)}
+                        className={`w-7 h-7 rounded-full text-xs font-bold transition ${activeSent === i ? 'bg-amber-400 text-slate-900 scale-110' : cursor === i ? 'bg-indigo-400' : 'bg-white/10 hover:bg-white/25'}`}>{i + 1}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {voiceRoles.length > 0 && (
+                <div className="text-xs text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                  <span>本題聲線：</span>
+                  {voiceRoles.map(([sp, e]) => <span key={sp}>{speakerLabel(sp)} → {e.voice ? `${e.voice.name.replace(/^Microsoft\s+/, '').replace(/\s*-\s*English.*$/, '')} (${e.voice.lang})` : `系統預設 (${e.lang})`}</span>)}
+                </div>
+              )}
+              {!synth && <p className="text-amber-300 text-sm">此瀏覽器不支援 Web Speech API，請改用 Chrome 或 Edge。</p>}
+            </div>
+
+            {/* ----- 逐字稿 ----- */}
+            <div className="px-5">
+              <div className="flex items-center justify-between">
+                <Toggle on={prefs.blind} onChange={v => updPrefs({ blind: v })} label={prefs.blind ? '🙈 盲聽模式（逐字稿已隱藏）' : '👀 顯示逐字稿'} />
+                {!prefs.blind && <span className="text-xs text-slate-400">點擊任一英文句子可單獨重聽</span>}
+              </div>
+              {!prefs.blind && (
+                <div className="mt-3 rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+                  {(() => {
+                    let base = 0;
+                    return current.segments.map((seg, si) => {
+                      const sents = splitSentences(seg.text); const start = base; base += sents.length;
+                      return (
+                        <div key={si}>
+                          <div className="text-xs font-bold text-indigo-600 mb-0.5">{speakerLabel(seg.speaker)}</div>
+                          <div className="leading-relaxed">
+                            {sents.map((t, k) => {
+                              const gi = start + k;
+                              return <span key={k} onClick={() => playSentence(gi)}
+                                className={`cursor-pointer rounded px-0.5 transition ${activeSent === gi ? 'bg-amber-200' : cursor === gi && player.status !== 'idle' ? 'bg-indigo-100' : 'hover:bg-indigo-50'}`}>
+                                <sup className="text-[10px] text-slate-400 mr-0.5">{gi + 1}</sup>{t}{' '}</span>;
+                            })}
+                          </div>
+                          {seg.zh && <div className="text-sm text-slate-500 mt-0.5">{seg.zh}</div>}
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </div>
+
+            {/* ----- 題幹與選項 ----- */}
+            <div className="p-5 space-y-3">
+              <div className={`text-lg font-semibold rounded-lg px-1 ${activeQuestion ? 'bg-amber-100' : ''}`}>{current.question}</div>
+              <div className="grid gap-2">
+                {current.options.map((o, i) => {
+                  const isAns = i === current.answerIndex, isSel = i === selected;
+                  let cls = 'border-slate-200 hover:border-indigo-400 hover:bg-indigo-50';
+                  if (answered) cls = isAns ? 'border-emerald-500 bg-emerald-50' : isSel ? 'border-rose-500 bg-rose-50' : 'border-slate-200 opacity-60';
+                  else if (activeOpt === i) cls = 'border-amber-400 bg-amber-50';
+                  return (
+                    <button key={i} onClick={() => answer(i)} disabled={answered}
+                      className={`text-left flex items-center gap-3 border-2 rounded-xl px-4 py-3 transition ${cls}`}>
+                      <span className={`w-8 h-8 shrink-0 rounded-full flex items-center justify-center font-bold ${answered && isAns ? 'bg-emerald-500 text-white' : answered && isSel ? 'bg-rose-500 text-white' : 'bg-slate-100'}`}>{LETTERS[i]}</span>
+                      <span className="flex-1">
+                        {hideOptText ? <span className="text-slate-400 italic">（請聆聽語音選項 {LETTERS[i]}）</span> : o}
+                        {answered && current.optionsZh && current.optionsZh[i] && <span className="block text-xs text-slate-500 mt-0.5">{current.optionsZh[i]}</span>}
+                      </span>
+                      {answered && isAns && <span className="text-emerald-600 font-bold">✓ 正解</span>}
+                      {answered && isSel && !isAns && <span className="text-rose-600 font-bold">✗ 您的答案</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* ----- 解析 ----- */}
+            {answered && (
+              <div className="px-5 pb-5 space-y-3">
+                <div className={`rounded-xl p-4 font-bold ${selected === current.answerIndex ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                  {selected === current.answerIndex ? `🎉 答對了！連勝 ${stats.streak} 題` : `😣 答錯了，正確答案是 (${LETTERS[current.answerIndex]})`}
+                  {prefs.blind && <button onClick={() => updPrefs({ blind: false })} className="ml-3 text-sm font-normal underline">顯示中英逐字稿</button>}
+                </div>
+                {current.translation ? (
+                  <div className="rounded-xl border border-slate-200 p-4">
+                    <div className="text-sm font-bold text-slate-500 mb-1">📝 完整翻譯</div>
+                    <div className="whitespace-pre-wrap text-sm leading-relaxed">{current.translation}</div>
+                  </div>
+                ) : current.questionZh && current.part !== 'Part 2' ? (
+                  <div className="rounded-xl border border-slate-200 p-4 text-sm">
+                    <span className="font-bold text-slate-500">📝 題幹翻譯：</span>{current.questionZh}
+                    <span className="text-xs text-slate-400 ml-2">（逐句翻譯請見逐字稿，選項翻譯在各選項下方）</span>
+                  </div>
+                ) : null}
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
+                  <div className="text-sm font-bold text-indigo-600 mb-1">🎯 TOEIC 800+ 考點解析</div>
+                  <div className="whitespace-pre-wrap text-sm leading-relaxed">{String(current.explanation || '').replace(/[｜|]\s*(?=干擾)/g, '\n')}</div>
+                  {current.model && <div className="text-[11px] text-slate-400 mt-2">出題模型：{current.model}</div>}
+                </div>
+              </div>
+            )}
+
+            <div className="px-5 pb-5 flex items-center justify-between gap-3 border-t border-slate-100 pt-4">
+              <span className="text-xs text-slate-400">{answered ? '按 Enter 進入下一題' : '未作答就跳過的題目會移到題庫最後'}</span>
+              <button onClick={goNext} className={`px-6 py-2.5 rounded-xl font-bold ${answered ? 'bg-indigo-600 text-white hover:bg-indigo-700' : 'bg-slate-100 hover:bg-slate-200'}`}>
+                {answered ? '下一題 →' : '跳過 →'}
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* ===== 快捷鍵說明 ===== */}
+        <section className="text-xs text-slate-500 flex flex-wrap gap-x-5 gap-y-1 justify-center pt-2">
+          <span><kbd className="px-1.5 py-0.5 bg-white border rounded">Space</kbd> 播放／暫停</span>
+          <span><kbd className="px-1.5 py-0.5 bg-white border rounded">A–D</kbd> 或 <kbd className="px-1.5 py-0.5 bg-white border rounded">1–4</kbd> 作答</span>
+          <span><kbd className="px-1.5 py-0.5 bg-white border rounded">← →</kbd> 上一句／下一句</span>
+          <span><kbd className="px-1.5 py-0.5 bg-white border rounded">Enter</kbd> 下一題</span>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
